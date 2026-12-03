@@ -74,28 +74,44 @@ impl<'info> Claim<'info> {
         let pow = 10u64
             .checked_pow(MINT_DECIMALS as u32)
             .ok_or(ProposalError::NumericalOverflow)?;
-        let claim_amount = self
-            .backer_account
-            .claim_amount
+
+        // L-04: claim up to the whole-token amount the vault can currently cover, rather than
+        // requiring the entire recorded balance in one transfer. Credits accumulate across
+        // milestone rounds and milestone burns draw from the same vault; a privileged action
+        // (an extra round, a budget increase, a repeated airdrop) can leave the vault unable to
+        // pay the full outstanding balance. Previously that made the whole claim revert, blocking
+        // even earlier rounds' rewards that the vault could have paid. Partial claims unblock
+        // those; the unpaid remainder stays on the receipt for a later claim.
+        let requested_whole = self.backer_account.claim_amount;
+        let vault_whole = self.token_vault.amount.saturating_div(pow);
+        let claimable_whole = requested_whole.min(vault_whole);
+        let claim_amount = claimable_whole
             .checked_mul(pow)
             .ok_or(ProposalError::NumericalOverflow)?;
 
-        anchor_spl::token::transfer(
-            CpiContext::new_with_signer(
-                self.token_program.to_account_info(),
-                Transfer {
-                    from: self.token_vault.to_account_info(),
-                    to: self.backer_token_account.to_account_info(),
-                    authority: self.vault_authority.to_account_info(),
-                },
-                signer_seeds,
-            ),
-            claim_amount,
-        )?;
+        if claim_amount > 0 {
+            anchor_spl::token::transfer(
+                CpiContext::new_with_signer(
+                    self.token_program.to_account_info(),
+                    Transfer {
+                        from: self.token_vault.to_account_info(),
+                        to: self.backer_token_account.to_account_info(),
+                        authority: self.vault_authority.to_account_info(),
+                    },
+                    signer_seeds,
+                ),
+                claim_amount,
+            )?;
+        }
 
-        // set claim amount to zero, for succesive airdrops
-        self.backer_account.claim_amount = 0;
-        self.backer_account.claimed_upto = self.backer_account.settle_cycle;
+        // Reduce the recorded balance by what was actually paid; any shortfall remains claimable.
+        self.backer_account.claim_amount = requested_whole
+            .checked_sub(claimable_whole)
+            .ok_or(ProposalError::NumericalOverflow)?;
+        // Only advance claimed_upto once the receipt is fully paid out.
+        if self.backer_account.claim_amount == 0 {
+            self.backer_account.claimed_upto = self.backer_account.settle_cycle;
+        }
 
         emit!(AirdropClaimed {
             proposal_address: self.proposal.key(),

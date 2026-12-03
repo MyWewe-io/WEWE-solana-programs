@@ -56,9 +56,13 @@ impl<'info> Refund<'info> {
     pub fn handle_refund(&mut self) -> Result<()> {
         require!(self.proposal.is_rejected, ProposalError::BackingNotEnded);
         
-        // Calculate what was actually deposited (amount minus the fee that was deducted)
-        // This matches what was added to total_backing in ix_back_token.rs
-        let deposited_amount = self.config.amount_to_raise_per_user;
+        // M-02: refund the exact principal recorded on the receipt at deposit time, NOT the
+        // current global `amount_to_raise_per_user`. The configure authority can reprice future
+        // launches while refunds are outstanding; using the live price would pay out more or
+        // less than was deposited, and on a multi-backer proposal the first refund could drain
+        // other backers' principal (or fail outright). `deposit_amount` is what ix_back_token
+        // recorded and what was added to `total_backing`.
+        let deposited_amount = self.backer_account.deposit_amount;
         
         // Get refund fee basis points with validation
         // If uninitialized (likely 0 or garbage), default to 0 to avoid overflow
