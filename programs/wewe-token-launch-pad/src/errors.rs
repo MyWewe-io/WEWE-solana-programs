@@ -106,4 +106,13 @@ pub enum ProposalError {
 
     #[msg("Insufficient funds in vault to cover proposal requirements")]
     InsufficientFunds,
+
+    #[msg("Milestone budget is too small to produce a non-zero per-backer share")]
+    InvalidMilestoneBudget,
+
+    #[msg("Operation not allowed while a milestone is active")]
+    MilestoneActive,
+
+    #[msg("Pool or position does not match the one recorded for this proposal")]
+    PositionMismatch,
 }
