@@ -141,7 +141,7 @@ impl<'info> DammV2<'info> {
 
         let now = Clock::get()?.unix_timestamp;
         let elapsed = now.saturating_sub(self.proposal.time_started);
-        if elapsed >= SECONDS_TO_DAYS * 3 && self.proposal.total_backers < self.config.min_backers // MINIMUM_BACKERS 
+        if elapsed >= SECONDS_TO_DAYS * 3 && self.proposal.total_backers < self.config.min_backers // MINIMUM_BACKERS
         {
             self.proposal.is_rejected = true;
             emit!(ProposalRejected {
@@ -149,6 +149,11 @@ impl<'info> DammV2<'info> {
                 proposal_address: self.proposal.key(),
                 mint_account: self.proposal.mint_account.key(),
             });
+            // L-05: persist the automatic rejection. Falling through to the
+            // `require!(!is_rejected)` below made the instruction fail, which reverted the flag
+            // and the event, so the auto-rejection could never take effect and refunds stayed
+            // blocked until a separate reject_proposal call. Return Ok so the flag is committed.
+            return Ok(());
         }
         require!(!self.proposal.is_rejected, ProposalError::ProposalRejected);
         require!(
@@ -205,6 +210,11 @@ impl<'info> DammV2<'info> {
             token_program_a: &self.token_base_program,
             token_vault: &self.token_vault,
             maker_amount: self.config.maker_token_amount,
+            // M-03: on a relaunch the WSOL vault already holds the backing staged by the reset
+            // (reset requires wsol_vault.amount >= total_backing). Re-debiting native SOL here
+            // would charge the shared native vault a second time and consume SOL reserved for
+            // other pending proposals. Skip the native transfer + sync on a relaunch.
+            is_relaunch: self.proposal.is_relaunch,
         })?;
 
         // Reload vaults after funding to get updated balances
@@ -257,7 +267,9 @@ impl<'info> DammV2<'info> {
         // - sqrtMaxPrice -> MAX_SQRT_PRICE
         // - poolFees -> configured fee parameters
         // - activationType -> 1 (Timestamp)
-        // - collectFeeMode -> 1 (BothToken)
+        // - collectFeeMode -> 1 (OnlyB): in cp-amm 0.2.0 discriminant 1 is `OnlyB`, so ALL
+        //   trading fees accrue in token B (WSOL). The fee-collection instruction must therefore
+        //   handle the WSOL side correctly (see ix_collect_pool_fees.rs, H-01).
         damm_v2_cpi::cpi::initialize_pool_with_dynamic_config(
             CpiContext::new_with_signer(
                 self.amm_program.to_account_info(),
@@ -368,6 +380,16 @@ impl<'info> DammV2<'info> {
         let now = Clock::get()?.unix_timestamp;
         self.proposal.is_pool_launched = true;
         self.proposal.launch_timestamp = Some(now);
+        // M-05: capture the per-milestone budget in force at launch, so later global config
+        // changes cannot retroactively alter this proposal's rewards (read in airdrop/snapshot).
+        self.proposal.milestone_budget = self.config.total_airdrop_amount_per_milestone;
+        // L-01: bind this proposal to the exact pool + position it launched, so fee collection
+        // cannot pair this proposal with a different launch's position.
+        self.proposal.pool = self.pool.key();
+        self.proposal.position = self.position.key();
+        // M-03: launch complete, clear the relaunch marker so the next genuine launch (if any)
+        // funds normally.
+        self.proposal.is_relaunch = false;
 
         emit!(CoinLaunched {
             proposal_address: self.proposal.key(),
@@ -398,6 +420,7 @@ pub struct FundCreatorAuthorityAccounts<'b, 'info> {
     pub creator_authority: &'b AccountInfo<'info>,
     pub maker_token_account: &'b Box<InterfaceAccount<'info, TokenAccount>>,
     pub maker_amount: u64,
+    pub is_relaunch: bool,
 }
 
 pub fn fund_creator_authority<'b, 'info>(
@@ -411,30 +434,37 @@ pub fn fund_creator_authority<'b, 'info>(
         maker_token_account,
         token_program_a,
         token_vault,
-        maker_amount
+        maker_amount,
+        is_relaunch,
     } = accounts;
 
     let signer_seeds: &[&[&[u8]]] = &[&[VAULT_AUTHORITY, &[VAULT_BUMP]]];
 
-    let program_id = system_program.to_account_info();
-    let cpi_context = CpiContext::new_with_signer(
-        program_id,
-        Transfer {
-            from: creator_authority.to_account_info(),
-            to: wsol_vault.to_account_info(),
-        },
-        signer_seeds,
-    );
+    // M-03: skip the native -> WSOL funding on a relaunch. The reset already required the WSOL
+    // vault to hold the full backing (staged), so re-transferring native `total_backing` here
+    // would double-charge the shared native vault and consume SOL owed to other pending
+    // proposals. On a first launch (is_relaunch == false) this funds the pool as before.
+    if !is_relaunch {
+        let program_id = system_program.to_account_info();
+        let cpi_context = CpiContext::new_with_signer(
+            program_id,
+            Transfer {
+                from: creator_authority.to_account_info(),
+                to: wsol_vault.to_account_info(),
+            },
+            signer_seeds,
+        );
 
-    transfer(cpi_context, proposal.total_backing)?;
+        transfer(cpi_context, proposal.total_backing)?;
 
-    let cpi_accounts = token::SyncNative {
-        account: wsol_vault.to_account_info(),
-    };
-    let cpi_program = wsol_vault.to_account_info();
-    let cpi_ctx = CpiContext::new(cpi_program, cpi_accounts);
-    token::sync_native(cpi_ctx)?;
-    
+        let cpi_accounts = token::SyncNative {
+            account: wsol_vault.to_account_info(),
+        };
+        let cpi_program = wsol_vault.to_account_info();
+        let cpi_ctx = CpiContext::new(cpi_program, cpi_accounts);
+        token::sync_native(cpi_ctx)?;
+    }
+
     // Transfer 1% Tokens to proposal maker
     anchor_spl::token::transfer(
         CpiContext::new_with_signer(

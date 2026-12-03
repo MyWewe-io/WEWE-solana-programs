@@ -1,7 +1,7 @@
 use anchor_lang::prelude::*;
 use anchor_spl::{
     associated_token::AssociatedToken,
-    token::{close_account, CloseAccount, Token},
+    token::Token,
     token_interface::{TokenAccount, TokenInterface},
 };
 
@@ -49,7 +49,9 @@ pub struct ClaimPositionFee<'info> {
     )]
     pub vault_authority: SystemAccount<'info>,
 
-    /// CHECK:
+    /// CHECK: base mint; L-01: must be this proposal's own mint so fees cannot be claimed for a
+    /// position whose base token belongs to a different proposal.
+    #[account(constraint = token_a_mint.key() == proposal.mint_account @ ProposalError::PositionMismatch)]
     pub token_a_mint: UncheckedAccount<'info>,
 
     /// CHECK:
@@ -89,11 +91,12 @@ pub struct ClaimPositionFee<'info> {
     )]
     pub maker_token_account: Box<InterfaceAccount<'info, TokenAccount>>,
 
-    /// CHECK: pool address
+    /// CHECK: pool address; L-01: must match the pool bound to this proposal at launch.
+    #[account(constraint = pool.key() == proposal.pool @ ProposalError::PositionMismatch)]
     pub pool: UncheckedAccount<'info>,
 
-    /// CHECK: position address
-    #[account(mut)]
+    /// CHECK: position address; L-01: must match the position bound to this proposal at launch.
+    #[account(mut, constraint = position.key() == proposal.position @ ProposalError::PositionMismatch)]
     pub position: UncheckedAccount<'info>,
 
     /// The user token a account - vault for token A
@@ -122,44 +125,6 @@ pub struct ClaimPositionFee<'info> {
 
     /// CHECK:
     pub position_nft_account: UncheckedAccount<'info>,
-
-    /// CHECK: Temporary WSOL account for treasury unwrapping (PDA derived from token program)
-    /// PDA: [b"temp_wsol", vault_authority, proposal, b"treasury"]
-    #[account(
-        mut,
-        constraint = {
-            let (expected_pda, _) = Pubkey::find_program_address(
-                &[
-                    b"temp_wsol",
-                    vault_authority.key().as_ref(),
-                    proposal.key().as_ref(),
-                    b"treasury",
-                ],
-                &token_b_program.key(),
-            );
-            treasury_temp_wsol.key() == expected_pda
-        } @ ProposalError::IncorrectAccount
-    )]
-    pub treasury_temp_wsol: UncheckedAccount<'info>,
-
-    /// CHECK: Temporary WSOL account for maker unwrapping (PDA derived from token program)
-    /// PDA: [b"temp_wsol", vault_authority, proposal, b"maker"]
-    #[account(
-        mut,
-        constraint = {
-            let (expected_pda, _) = Pubkey::find_program_address(
-                &[
-                    b"temp_wsol",
-                    vault_authority.key().as_ref(),
-                    proposal.key().as_ref(),
-                    b"maker",
-                ],
-                &token_b_program.key(),
-            );
-            maker_temp_wsol.key() == expected_pda
-        } @ ProposalError::IncorrectAccount
-    )]
-    pub maker_temp_wsol: UncheckedAccount<'info>,
 
     pub token_a_program: Interface<'info, TokenInterface>,
 
@@ -260,44 +225,26 @@ impl<'info> ClaimPositionFee<'info> {
             )?;
         }
 
-        // Unwrap WSOL (token_b) to SOL before transferring
-        // We use PDA-derived temporary accounts (validated at account struct level)
+        // H-01: pay the WSOL (token_b) shares directly into the recipients' validated WSOL token
+        // accounts (`wewe_wsol_account` / `maker_wsol_account`, created and checked in the
+        // Accounts struct with mint == token_b_mint and the correct authority).
+        //
+        // The previous implementation transferred WSOL into two "temporary" accounts whose
+        // addresses were derived with `find_program_address(..., &token_b_program.key())`. A
+        // token account can only come into existence if its own allocation is signed, and only
+        // the deriving program can sign for a PDA; the SPL Token program never signs for those
+        // seeds and this program cannot either, so no account could ever exist at those
+        // addresses and the very first WSOL transfer reverted — permanently locking every pool's
+        // fees (pools collect fees in WSOL, collect_fee_mode = OnlyB). Recipients receive WSOL
+        // and can unwrap it themselves; no native-SOL transfer to non-`mut` accounts is needed.
         if treasury_b > 0 {
-            // Transfer WSOL to temporary PDA account
             anchor_spl::token::transfer(
                 CpiContext::new_with_signer(
                     self.token_b_program.to_account_info(),
                     anchor_spl::token::Transfer {
                         from: self.token_b_account.to_account_info(),
-                        to: self.treasury_temp_wsol.to_account_info(),
+                        to: self.wewe_wsol_account.to_account_info(),
                         authority: self.vault_authority.to_account_info(),
-                    },
-                    &[&vault_authority_seeds[..]],
-                ),
-                treasury_b,
-            )?;
-
-            // Close the temporary WSOL account to unwrap it to SOL
-            // The SOL (lamports) will be sent to the account owner (vault_authority)
-            close_account(
-                CpiContext::new_with_signer(
-                    self.token_b_program.to_account_info(),
-                    CloseAccount {
-                        account: self.treasury_temp_wsol.to_account_info(),
-                        destination: self.vault_authority.to_account_info(),
-                        authority: self.vault_authority.to_account_info(),
-                    },
-                    &[&vault_authority_seeds[..]],
-                ),
-            )?;
-
-            // Transfer SOL from vault_authority to treasury
-            anchor_lang::system_program::transfer(
-                CpiContext::new_with_signer(
-                    self.system_program.to_account_info(),
-                    anchor_lang::system_program::Transfer {
-                        from: self.vault_authority.to_account_info(),
-                        to: self.wewe_treasury.to_account_info(),
                     },
                     &[&vault_authority_seeds[..]],
                 ),
@@ -306,40 +253,13 @@ impl<'info> ClaimPositionFee<'info> {
         }
 
         if maker_b > 0 {
-            // Transfer WSOL to temporary PDA account
             anchor_spl::token::transfer(
                 CpiContext::new_with_signer(
                     self.token_b_program.to_account_info(),
                     anchor_spl::token::Transfer {
                         from: self.token_b_account.to_account_info(),
-                        to: self.maker_temp_wsol.to_account_info(),
+                        to: self.maker_wsol_account.to_account_info(),
                         authority: self.vault_authority.to_account_info(),
-                    },
-                    &[&vault_authority_seeds[..]],
-                ),
-                maker_b,
-            )?;
-
-            // Close the temporary WSOL account to unwrap it to SOL
-            close_account(
-                CpiContext::new_with_signer(
-                    self.token_b_program.to_account_info(),
-                    CloseAccount {
-                        account: self.maker_temp_wsol.to_account_info(),
-                        destination: self.vault_authority.to_account_info(),
-                        authority: self.vault_authority.to_account_info(),
-                    },
-                    &[&vault_authority_seeds[..]],
-                ),
-            )?;
-
-            // Transfer SOL from vault_authority to maker
-            anchor_lang::system_program::transfer(
-                CpiContext::new_with_signer(
-                    self.system_program.to_account_info(),
-                    anchor_lang::system_program::Transfer {
-                        from: self.vault_authority.to_account_info(),
-                        to: self.maker.to_account_info(),
                     },
                     &[&vault_authority_seeds[..]],
                 ),
