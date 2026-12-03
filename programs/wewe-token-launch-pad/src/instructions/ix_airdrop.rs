@@ -83,7 +83,9 @@ impl<'info> Airdrop<'info> {
 
         let signer_seeds: &[&[&[u8]]] = &[&[VAULT_AUTHORITY, &[VAULT_BUMP]]];
 
-        let amount = self.config.total_airdrop_amount_per_milestone // TOTAL_AIRDROP_AMOUNT_PER_MILESTONE
+        // M-05: use the per-milestone budget captured on the proposal at launch, not the live
+        // global config, so the initial airdrop matches the terms the proposal launched under.
+        let amount = self.proposal.milestone_budget // TOTAL_AIRDROP_AMOUNT_PER_MILESTONE recorded at launch
             .checked_div(self.proposal.total_backers)
             .ok_or(ProposalError::NumericalOverflow)?;
 
@@ -103,13 +105,20 @@ impl<'info> Airdrop<'info> {
         self.backer_account.initial_airdrop_received = true;
 
         // Decrement the backer's active proposal count since the pool is launched
-        // and the proposal is no longer "active" in the backing phase
-        if self.backer_proposal_count.active_count > 0 {
-            self.backer_proposal_count.active_count = self
-                .backer_proposal_count
-                .active_count
-                .checked_sub(1)
-                .ok_or(ProposalError::NumericalOverflow)?;
+        // and the proposal is no longer "active" in the backing phase.
+        // L-02: release the wallet-wide backing slot exactly once per receipt. A multisig reset
+        // can clear `initial_airdrop_received` to allow a replacement airdrop (e.g. after a
+        // relaunch assigns a new mint); without this guard that replacement would decrement the
+        // wallet-wide active count a second time, letting the wallet exceed the backing cap.
+        if !self.backer_account.slot_released {
+            self.backer_account.slot_released = true;
+            if self.backer_proposal_count.active_count > 0 {
+                self.backer_proposal_count.active_count = self
+                    .backer_proposal_count
+                    .active_count
+                    .checked_sub(1)
+                    .ok_or(ProposalError::NumericalOverflow)?;
+            }
         }
         emit!(AirdropClaimed {
             proposal_address: self.proposal.key(),
