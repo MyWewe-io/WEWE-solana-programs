@@ -3,9 +3,10 @@ use crate::{
     errors::ProposalError,
     event::BackerMilestoneSettled,
     state::{backers::Backers, config::Configs, proposal::Proposal},
+    utils::merkle::{snapshot_leaf, verify_proof},
 };
 use anchor_lang::prelude::*;
-use anchor_spl::token::{Mint, TokenAccount};
+use anchor_spl::token::Mint;
 
 #[derive(Accounts)]
 pub struct SnapshotBacker<'info> {
@@ -15,7 +16,7 @@ pub struct SnapshotBacker<'info> {
     #[account(mut)]
     pub proposal: Account<'info, Proposal>,
 
-    /// CHECK: wallet being processed
+    /// CHECK: wallet being processed; its key is bound into the snapshot Merkle leaf below.
     pub backer: UncheckedAccount<'info>,
 
     #[account(
@@ -28,20 +29,31 @@ pub struct SnapshotBacker<'info> {
     #[account(constraint = mint_account.key() == proposal.mint_account @ ProposalError::NotOwner)]
     pub mint_account: Account<'info, Mint>,
 
-    #[account(
-        constraint = backer_token_account.mint  == mint_account.key() @ ProposalError::NotOwner,
-        constraint = backer_token_account.owner == backer.key()      @ ProposalError::NotOwner,
-    )]
-    pub backer_token_account: Account<'info, TokenAccount>,
     pub config: Account<'info, Configs>,
 }
 
 impl<'info> SnapshotBacker<'info> {
-    pub fn handle_snapshot(&mut self) -> Result<()> {
+    // M-01: `snapshot_balance` is the backer's token balance (base units) at the round's fixed
+    // snapshot slot, proven by `proof` against the root stored by set_milestone_snapshot. The
+    // balance is NO LONGER read from a live token account, so it cannot change between the
+    // moment the snapshot was taken and the moment this backer is settled.
+    pub fn handle_snapshot(&mut self, snapshot_balance: u64, proof: Vec<[u8; 32]>) -> Result<()> {
         require!(self.proposal.is_pool_launched, ProposalError::TargetNotMet);
         require!(
             self.proposal.milestone_active,
             ProposalError::NoMilestoneActive
+        );
+
+        // The snapshot root for this round must be set before any backer can be settled.
+        require!(
+            self.proposal.milestone_snapshot_root != [0u8; 32],
+            ProposalError::SnapshotRootNotSet
+        );
+        // Verify the (backer, snapshot_balance) leaf is committed to by the recorded root.
+        let leaf = snapshot_leaf(&self.backer.key(), snapshot_balance);
+        require!(
+            verify_proof(self.proposal.milestone_snapshot_root, leaf, &proof),
+            ProposalError::InvalidSnapshotProof
         );
 
         let cur = self.proposal.current_airdrop_cycle;
@@ -77,7 +89,7 @@ impl<'info> SnapshotBacker<'info> {
         // amount as it stands BEFORE this round's credit is added below; capture it now so it
         // can also feed the reputation score (L-03) consistently.
         let prior_claim = self.backer_account.claim_amount;
-        let actual_units = (self.backer_token_account.amount as u128)
+        let actual_units = (snapshot_balance as u128)
             .saturating_add((prior_claim as u128).saturating_mul(pow as u128));
 
         let bp = (actual_units.saturating_mul(10_000)).saturating_div(expected_units) as u64;
@@ -109,9 +121,7 @@ impl<'info> SnapshotBacker<'info> {
             // milestone burn depend on whether the backer happened to claim before or after the
             // snapshot, even though their net holdings were identical. `prior_claim` is the
             // unclaimed amount BEFORE this round's credit.
-            let held_base = self
-                .backer_token_account
-                .amount
+            let held_base = snapshot_balance
                 .saturating_div(pow)
                 .saturating_add(prior_claim);
             // Calculate reputation score: (held * 100) / original_airdrop_amount, capped at 100

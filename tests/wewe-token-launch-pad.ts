@@ -38,6 +38,7 @@ import {
   findBackerProposalCountPDA,
   findMetadataPDA,
   findTempWsolPDA,
+  SnapshotTree,
 } from './utils';
 
 const TOKEN_METADATA_PROGRAM_ID = new anchor.web3.PublicKey("metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s");
@@ -1511,15 +1512,67 @@ describe('Wewe Token Launch Pad - Integration Tests', () => {
     const proposalData = await program.account.proposal.fetch(proposal);
     const currentMint = proposalData.mintAccount;
     const currentBackerTokenAccount = findUserAta(backer.publicKey, currentMint);
-    
+
+    // M-01: capture the backer's balance at one slot, commit the Merkle root on-chain, then
+    // settle against the PROVEN snapshot balance instead of a live token-account read.
+    const balInfo = await provider.connection.getTokenAccountBalance(currentBackerTokenAccount);
+    const snapBalance = BigInt(balInfo.value.amount);
+    const slot = await provider.connection.getSlot();
+    const tree = new SnapshotTree([{ backer: backer.publicKey, balance: snapBalance }]);
+
+    // M-01 regression: before any root is committed, settlement must be refused.
+    try {
+      await program.methods
+        .snapshotBackerAmount(new BN(snapBalance.toString()), [])
+        .accounts({
+          authority: authority.publicKey,
+          proposal,
+          backer: backer.publicKey,
+          backerAccount,
+          mintAccount: currentMint,
+          config: configStruct,
+        })
+        .signers([authority])
+        .rpc();
+      assert.fail('snapshot should fail before the round root is set');
+    } catch (err) {
+      expect(err.message).to.include('SnapshotRootNotSet');
+    }
+
     await program.methods
-      .snapshotBackerAmount()
+      .setMilestoneSnapshot(tree.root(), new BN(slot))
+      .accounts({ authority: authority.publicKey, proposal, config: configStruct })
+      .signers([authority])
+      .rpc()
+      .then(confirm);
+
+    // M-01 regression: a balance that is not the one committed in the snapshot root cannot be
+    // proven — this is the double-count / inflated-balance path the fix closes.
+    try {
+      await program.methods
+        .snapshotBackerAmount(new BN((snapBalance + 1_000_000n).toString()), tree.proof(backer.publicKey))
+        .accounts({
+          authority: authority.publicKey,
+          proposal,
+          backer: backer.publicKey,
+          backerAccount,
+          mintAccount: currentMint,
+          config: configStruct,
+        })
+        .signers([authority])
+        .rpc();
+      assert.fail('snapshot should fail for a balance not in the committed root');
+    } catch (err) {
+      expect(err.message).to.include('InvalidSnapshotProof');
+    }
+
+    await program.methods
+      .snapshotBackerAmount(new BN(snapBalance.toString()), tree.proof(backer.publicKey))
       .accounts({
         authority: authority.publicKey,
         proposal,
         backer: backer.publicKey,
         backerAccount,
-        backerTokenAccount: currentBackerTokenAccount,
         mintAccount: currentMint,
         config: configStruct,
       })
@@ -1732,16 +1785,28 @@ describe('Wewe Token Launch Pad - Integration Tests', () => {
       await provider.sendAndConfirm(tx, [backer]);
     }  
   
-    // Take snapshot AFTER moving tokens away (or if no tokens to move, snapshot with current balance)
-    // Use currentBackerTokenAccount directly (same as test 13) - this was verified to have the correct mint above
+    // Take snapshot AFTER moving tokens away. M-01: the off-chain snapshot captures whatever
+    // balance exists at the snapshot slot, so the reduced post-transfer balance is what gets
+    // committed and scored — reproducing the "sold before snapshot → smaller reward" path.
+    const reducedInfo = await provider.connection.getTokenAccountBalance(currentBackerTokenAccount);
+    const reducedBalance = BigInt(reducedInfo.value.amount);
+    const snapSlot = await provider.connection.getSlot();
+    const tree = new SnapshotTree([{ backer: backer.publicKey, balance: reducedBalance }]);
+
+    await program.methods
+      .setMilestoneSnapshot(tree.root(), new BN(snapSlot))
+      .accounts({ authority: authority.publicKey, proposal, config: configStruct })
+      .signers([authority])
+      .rpc()
+      .then(confirm);
+
     const sig = await program.methods
-      .snapshotBackerAmount()
+      .snapshotBackerAmount(new BN(reducedBalance.toString()), tree.proof(backer.publicKey))
       .accounts({
         authority: authority.publicKey,
         proposal,
         backer: backer.publicKey,
         backerAccount,
-        backerTokenAccount: currentBackerTokenAccount,
         mintAccount: currentMint,
         config: configStruct,
       })
@@ -2026,14 +2091,22 @@ describe('Wewe Token Launch Pad - Integration Tests', () => {
         .then(confirm);
 
       // Snapshot backer (holder maintains full allocation - 100% reputation)
+      const burn1Info = await provider.connection.getTokenAccountBalance(testBackerTokenAccountBurn1);
+      const burn1Bal = BigInt(burn1Info.value.amount);
+      const burn1Tree = new SnapshotTree([{ backer: testBackerBurn1.publicKey, balance: burn1Bal }]);
       await program.methods
-        .snapshotBackerAmount()
+        .setMilestoneSnapshot(burn1Tree.root(), new BN(await provider.connection.getSlot()))
+        .accounts({ authority: authority.publicKey, proposal: testProposalBurn1, config: configStruct })
+        .signers([authority])
+        .rpc()
+        .then(confirm);
+      await program.methods
+        .snapshotBackerAmount(new BN(burn1Bal.toString()), burn1Tree.proof(testBackerBurn1.publicKey))
         .accounts({
           authority: authority.publicKey,
           proposal: testProposalBurn1,
           backer: testBackerBurn1.publicKey,
           backerAccount: testBackerAccountBurn1,
-          backerTokenAccount: testBackerTokenAccountBurn1,
           mintAccount: testMintBurn1.publicKey,
           config: configStruct,
         })
@@ -2285,14 +2358,22 @@ describe('Wewe Token Launch Pad - Integration Tests', () => {
         .then(confirm);
 
       // Snapshot backer (holder has 50% of original allocation - 50 reputation)
+      const burn2Info = await provider.connection.getTokenAccountBalance(testBackerTokenAccountBurn2);
+      const burn2Bal = BigInt(burn2Info.value.amount);
+      const burn2Tree = new SnapshotTree([{ backer: testBackerBurn2.publicKey, balance: burn2Bal }]);
       await program.methods
-        .snapshotBackerAmount()
+        .setMilestoneSnapshot(burn2Tree.root(), new BN(await provider.connection.getSlot()))
+        .accounts({ authority: authority.publicKey, proposal: testProposalBurn2, config: configStruct })
+        .signers([authority])
+        .rpc()
+        .then(confirm);
+      await program.methods
+        .snapshotBackerAmount(new BN(burn2Bal.toString()), burn2Tree.proof(testBackerBurn2.publicKey))
         .accounts({
           authority: authority.publicKey,
           proposal: testProposalBurn2,
           backer: testBackerBurn2.publicKey,
           backerAccount: testBackerAccountBurn2,
-          backerTokenAccount: testBackerTokenAccountBurn2,
           mintAccount: testMintBurn2.publicKey,
           config: configStruct,
         })
@@ -2517,13 +2598,12 @@ describe('Wewe Token Launch Pad - Integration Tests', () => {
 
       try {
         await program.methods
-          .snapshotBackerAmount()
+          .snapshotBackerAmount(new BN(0), [])
           .accounts({
             authority: unauthorizedUser.publicKey,
             proposal,
             backer: backer.publicKey,
             backerAccount,
-            backerTokenAccount: currentBackerTokenAccount,
             mintAccount: currentMint,
             config: configStruct,
           })
@@ -3539,13 +3619,12 @@ describe('Wewe Token Launch Pad - Integration Tests', () => {
 
       try {
         await program.methods
-          .snapshotBackerAmount()
+          .snapshotBackerAmount(new BN(0), [])
           .accounts({
             authority: authority.publicKey,
             proposal: testProposal9,
             backer: testBacker9.publicKey,
             backerAccount: testBackerAccount9,
-            backerTokenAccount: findUserAta(testBacker9.publicKey, testMint9.publicKey),
             mintAccount: testMint9.publicKey,
             config: configStruct,
           })
@@ -3703,6 +3782,8 @@ describe('Wewe Token Launch Pad - Integration Tests', () => {
     let testBackerAccount15: anchor.web3.PublicKey;
     let testMint15: anchor.web3.Keypair;
     let testBackerTokenAccount15: anchor.web3.PublicKey;
+    let testProposal15Tree: SnapshotTree;
+    let testProposal15SnapBal: bigint;
     before(async () => {
         const makerData = await program.account.makerAccount.fetch(makerAccount);
         const proposalIndex15 = makerData.proposalCount;
@@ -3828,39 +3909,48 @@ describe('Wewe Token Launch Pad - Integration Tests', () => {
             TOKEN_PROGRAM_ID, 
         );
         await provider.sendAndConfirm(new anchor.web3.Transaction().add(createAtaIx), [backer]);
-        
+
+        const p15Info = await provider.connection.getTokenAccountBalance(testBackerTokenAccount15);
+        testProposal15SnapBal = BigInt(p15Info.value.amount);
+        testProposal15Tree = new SnapshotTree([{ backer: backer.publicKey, balance: testProposal15SnapBal }]);
         await program.methods
-          .snapshotBackerAmount()
-          .accounts({
-            authority: authority.publicKey,
-            proposal: testProposal15,
-            backer: backer.publicKey, 
-            backerAccount: testBackerAccount15, 
-            backerTokenAccount: testBackerTokenAccount15, 
-            mintAccount: testMint15.publicKey,
-            config: configStruct,
-          })
+          .setMilestoneSnapshot(testProposal15Tree.root(), new BN(await provider.connection.getSlot()))
+          .accounts({ authority: authority.publicKey, proposal: testProposal15, config: configStruct })
           .signers([authority])
           .rpc()
-          .then(confirm); 
-    });
-    it('43. Fails when snapshotting same backer twice in same cycle', async () => {
-      // First snapshot succeeds (already done in test #13)
-      // Try to snapshot the same backer again in the same cycle
-      try {
+          .then(confirm);
         await program.methods
-          .snapshotBackerAmount()
+          .snapshotBackerAmount(new BN(testProposal15SnapBal.toString()), testProposal15Tree.proof(backer.publicKey))
           .accounts({
             authority: authority.publicKey,
             proposal: testProposal15,
             backer: backer.publicKey,
             backerAccount: testBackerAccount15,
-            backerTokenAccount: testBackerTokenAccount15,
             mintAccount: testMint15.publicKey,
             config: configStruct,
           })
           .signers([authority])
-          .rpc(); 
+          .rpc()
+          .then(confirm);
+    });
+    it('43. Fails when snapshotting same backer twice in same cycle', async () => {
+      // First snapshot succeeds (already done in test #13)
+      // Try to snapshot the same backer again in the same cycle
+      try {
+        // Root is already set for this round (test 42). Pass a valid proof so the call reaches
+        // the duplicate-settle guard rather than failing on proof verification.
+        await program.methods
+          .snapshotBackerAmount(new BN(testProposal15SnapBal.toString()), testProposal15Tree.proof(backer.publicKey))
+          .accounts({
+            authority: authority.publicKey,
+            proposal: testProposal15,
+            backer: backer.publicKey,
+            backerAccount: testBackerAccount15,
+            mintAccount: testMint15.publicKey,
+            config: configStruct,
+          })
+          .signers([authority])
+          .rpc();
 
         assert.fail('Should not allow snapshotting same backer twice in same cycle');
       } catch (err) { 
@@ -4075,14 +4165,22 @@ describe('Wewe Token Launch Pad - Integration Tests', () => {
       );
       await provider.sendAndConfirm(new anchor.web3.Transaction().add(createAtaIx_11b), [testBacker11b]);
 
+      const p11aInfo = await provider.connection.getTokenAccountBalance(testBackerTokenAccount11a);
+      const p11aBal = BigInt(p11aInfo.value.amount);
+      const p11Tree = new SnapshotTree([{ backer: testBacker11a.publicKey, balance: p11aBal }]);
       await program.methods
-        .snapshotBackerAmount()
+        .setMilestoneSnapshot(p11Tree.root(), new BN(await provider.connection.getSlot()))
+        .accounts({ authority: authority.publicKey, proposal: testProposal11, config: configStruct })
+        .signers([authority])
+        .rpc()
+        .then(confirm);
+      await program.methods
+        .snapshotBackerAmount(new BN(p11aBal.toString()), p11Tree.proof(testBacker11a.publicKey))
         .accounts({
           authority: authority.publicKey,
           proposal: testProposal11,
           backer: testBacker11a.publicKey,
           backerAccount: testBackerAccount11a,
-          backerTokenAccount: testBackerTokenAccount11a,
           mintAccount: testMint11.publicKey,
           config: configStruct,
         })

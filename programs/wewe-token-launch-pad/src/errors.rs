@@ -115,4 +115,13 @@ pub enum ProposalError {
 
     #[msg("Pool or position does not match the one recorded for this proposal")]
     PositionMismatch,
+
+    #[msg("Milestone balance snapshot root has not been set for this round")]
+    SnapshotRootNotSet,
+
+    #[msg("Milestone balance snapshot root is already set for this round")]
+    SnapshotRootAlreadySet,
+
+    #[msg("Snapshot proof does not verify against the recorded root")]
+    InvalidSnapshotProof,
 }

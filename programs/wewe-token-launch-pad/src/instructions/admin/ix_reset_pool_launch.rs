@@ -114,6 +114,11 @@ impl<'info> ResetPoolLaunch<'info> {
         self.proposal.pool = Pubkey::default();
         self.proposal.position = Pubkey::default();
 
+        // M-01: clear any recorded balance-snapshot root so a relaunched proposal starts a fresh
+        // milestone round with no stale commitment.
+        self.proposal.milestone_snapshot_root = [0u8; 32];
+        self.proposal.milestone_snapshot_slot = 0;
+
         // Update the mint account (use the initialized mint account's key)
         self.proposal.mint_account = self.mint_account.key();
 
