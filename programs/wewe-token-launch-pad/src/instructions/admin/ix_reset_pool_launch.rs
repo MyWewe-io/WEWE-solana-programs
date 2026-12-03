@@ -80,24 +80,46 @@ impl<'info> ResetPoolLaunch<'info> {
             self.proposal.is_pool_launched,
             ProposalError::PoolNotInitialized
         );
-        
+
+        // M-06: refuse to reset while a milestone is active. Resetting mid-milestone zeroes the
+        // round's processed-backer count and reputation sum on reopen, but already-settled
+        // receipts keep the current cycle marker and cannot be settled again. The round could
+        // then never reach "all backers settled", so it could never close and no later reward
+        // cycle could start — permanently stalling the proposal's reward loop. Recovery must
+        // happen between milestones.
+        require!(
+            !self.proposal.milestone_active,
+            ProposalError::MilestoneActive
+        );
+
         // Check that WSOL vault has enough funds to cover the proposal's total_backing
         require!(
             self.wsol_vault.amount >= self.proposal.total_backing,
             ProposalError::InsufficientFunds
         );
-        
+
         // Reset the pool launch flag
         self.proposal.is_pool_launched = false;
 
         self.proposal.milestone_active = false;
-        
+
+        // M-03: mark this as a relaunch. The WSOL vault now holds the backing staged above, so
+        // the subsequent launch must NOT re-debit native SOL from the shared vault (which would
+        // consume SOL reserved for other pending proposals). Cleared on a successful launch.
+        self.proposal.is_relaunch = true;
+
+        // L-01: the recorded pool/position no longer apply (the old position stays locked but is
+        // no longer this proposal's live launch). Clear them so fee collection cannot target the
+        // stale pool until a relaunch binds a fresh pool + position.
+        self.proposal.pool = Pubkey::default();
+        self.proposal.position = Pubkey::default();
+
         // Update the mint account (use the initialized mint account's key)
         self.proposal.mint_account = self.mint_account.key();
-        
+
         // Optionally reset launch_timestamp (set to None)
         self.proposal.launch_timestamp = None;
-        
+
         Ok(())
     }
 }
