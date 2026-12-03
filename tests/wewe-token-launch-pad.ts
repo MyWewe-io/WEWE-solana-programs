@@ -120,6 +120,9 @@ describe('Wewe Token Launch Pad - Integration Tests', () => {
   // Use hardcoded config address from devnet
   const config = new anchor.web3.PublicKey("7xeqWqnS4VMguYMexgtw1vxXt3cM8eh6vyvUkYgv2aJY");
   const pdas = derivePoolPDAs(program.programId, cpAmm.programId, mint.publicKey, WSOL_MINT, maker.publicKey, config);
+  // Pool pdas the 10.5b relaunch actually launches with (its position depends on a random
+  // position-NFT mint, so it can't be re-derived later). Fee-collection tests reuse it.
+  let relaunchPdas: ReturnType<typeof derivePoolPDAs>;
 
   // Setup: Ensure CP-AMM config account exists in local validator
   before(async () => {
@@ -1278,6 +1281,9 @@ describe('Wewe Token Launch Pad - Integration Tests', () => {
     
     // Derive new pool PDAs for the current mint
     const newPdas = derivePoolPDAs(program.programId, cpAmm.programId, currentMint, WSOL_MINT, maker.publicKey, config);
+    // Stash for the fee-collection tests (16, 23): the proposal is now bound to this pool +
+    // position (L-01) and the position cannot be re-derived from the mint alone.
+    relaunchPdas = newPdas;
     
     // Get token vault balance before launch
     let tokenVaultBalanceBefore = new BN(0);
@@ -1604,19 +1610,25 @@ describe('Wewe Token Launch Pad - Integration Tests', () => {
   });
   
   it('16. Claims position fee and distributes tokens', async () => {
+    // After the 10.5a reset + 10.5b relaunch the proposal's live mint/pool/position changed.
+    // Fee collection is now bound to the proposal's recorded pool + position (L-01). The DAMM
+    // position depends on a random position-NFT mint generated at launch, so it can't be
+    // re-derived here; reuse the exact pdas 10.5b launched with (stashed in relaunchPdas).
+    const proposalData = await program.account.proposal.fetch(proposal);
+    const currentMint = proposalData.mintAccount;
+    const [currentVault] = getTokenVaultAddress(vaultAuthority, currentMint, program.programId);
+
     const weweTreasury = new anchor.web3.PublicKey("76U9hvHNUNn7YV5FekSzDHzqnHETsUpDKq4cMj2dMxNi");
     const weweWsolAccount = getAssociatedTokenAddressSync(WSOL_MINT, weweTreasury, true);
-    const weweTokenAccount = getAssociatedTokenAddressSync(mint.publicKey, weweTreasury, true);
+    const weweTokenAccount = getAssociatedTokenAddressSync(currentMint, weweTreasury, true);
     const makerWsolAccount = getAssociatedTokenAddressSync(WSOL_MINT, maker.publicKey, true);
     const [wsolVault] = getTokenVaultAddress(vaultAuthority, WSOL_MINT, program.programId);
-    const treasuryTempWsol = findTempWsolPDA(vaultAuthority, proposal, true);
-    const makerTempWsol = findTempWsolPDA(vaultAuthority, proposal, false);
     const computeUnitsIx = ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 });
 
     const tx = await program.methods
       .claimPoolFee()
       .accounts({
-        poolAuthority: pdas.poolAuthority,
+        poolAuthority: relaunchPdas.poolAuthority,
         payer: authority.publicKey,
         maker: maker.publicKey,
         weweTreasury,
@@ -1625,22 +1637,20 @@ describe('Wewe Token Launch Pad - Integration Tests', () => {
         weweWsolAccount,
         weweTokenAccount,
         makerWsolAccount,
-        makerTokenAccount: pdas.makerTokenAccount,
-        pool: pdas.pool,
-        position: pdas.position,
-        tokenAAccount: vault,
+        makerTokenAccount: relaunchPdas.makerTokenAccount,
+        pool: relaunchPdas.pool,
+        position: relaunchPdas.position,
+        tokenAAccount: currentVault,
         tokenBAccount: wsolVault,
-        tokenAVault: pdas.tokenAVault,
-        tokenBVault: pdas.tokenBVault,
-        tokenAMint: mint.publicKey,
+        tokenAVault: relaunchPdas.tokenAVault,
+        tokenBVault: relaunchPdas.tokenBVault,
+        tokenAMint: currentMint,
         tokenBMint: WSOL_MINT,
-        positionNftAccount: pdas.positionNftAccount,
-        treasuryTempWsol,
-        makerTempWsol,
+        positionNftAccount: relaunchPdas.positionNftAccount,
         tokenAProgram: TOKEN_PROGRAM_ID,
         tokenBProgram: TOKEN_PROGRAM_ID,
         ammProgram: cpAmm.programId,
-        eventAuthority: pdas.dammEventAuthority,
+        eventAuthority: relaunchPdas.dammEventAuthority,
         systemProgram: anchor.web3.SystemProgram.programId,
         tokenProgram: TOKEN_PROGRAM_ID,
         associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
@@ -2587,19 +2597,23 @@ describe('Wewe Token Launch Pad - Integration Tests', () => {
 
     it('23. Fails when unauthorized user tries to claim pool fees', async () => {
       const unauthorizedUser = anchor.web3.Keypair.generate();
+      // Target the proposal's current (post-relaunch) mint/pool so account validation passes and
+      // the unauthorized payer is rejected by the access-control gate (NotOwner), not by the
+      // L-01 pool/position binding.
+      const proposalData = await program.account.proposal.fetch(proposal);
+      const currentMint = proposalData.mintAccount;
+      const [currentVault] = getTokenVaultAddress(vaultAuthority, currentMint, program.programId);
       const weweTreasury = new anchor.web3.PublicKey("76U9hvHNUNn7YV5FekSzDHzqnHETsUpDKq4cMj2dMxNi");
       const weweWsolAccount = getAssociatedTokenAddressSync(WSOL_MINT, weweTreasury, true);
-      const weweTokenAccount = getAssociatedTokenAddressSync(mint.publicKey, weweTreasury, true);
+      const weweTokenAccount = getAssociatedTokenAddressSync(currentMint, weweTreasury, true);
       const makerWsolAccount = getAssociatedTokenAddressSync(WSOL_MINT, maker.publicKey, true);
       const [wsolVault] = getTokenVaultAddress(vaultAuthority, WSOL_MINT, program.programId);
-      const treasuryTempWsol = findTempWsolPDA(vaultAuthority, proposal, true);
-      const makerTempWsol = findTempWsolPDA(vaultAuthority, proposal, false);
 
       try {
         await program.methods
           .claimPoolFee()
           .accounts({
-            poolAuthority: pdas.poolAuthority,
+            poolAuthority: relaunchPdas.poolAuthority,
             payer: unauthorizedUser.publicKey,
             maker: maker.publicKey,
             weweTreasury,
@@ -2608,22 +2622,20 @@ describe('Wewe Token Launch Pad - Integration Tests', () => {
             weweWsolAccount,
             weweTokenAccount,
             makerWsolAccount,
-            makerTokenAccount: pdas.makerTokenAccount,
-            pool: pdas.pool,
-            position: pdas.position,
-            tokenAAccount: vault,
+            makerTokenAccount: relaunchPdas.makerTokenAccount,
+            pool: relaunchPdas.pool,
+            position: relaunchPdas.position,
+            tokenAAccount: currentVault,
             tokenBAccount: wsolVault,
-            tokenAVault: pdas.tokenAVault,
-            tokenBVault: pdas.tokenBVault,
-            tokenAMint: mint.publicKey,
+            tokenAVault: relaunchPdas.tokenAVault,
+            tokenBVault: relaunchPdas.tokenBVault,
+            tokenAMint: currentMint,
             tokenBMint: WSOL_MINT,
-            positionNftAccount: pdas.positionNftAccount,
-            treasuryTempWsol,
-            makerTempWsol,
+            positionNftAccount: relaunchPdas.positionNftAccount,
             tokenAProgram: TOKEN_PROGRAM_ID,
             tokenBProgram: TOKEN_PROGRAM_ID,
             ammProgram: cpAmm.programId,
-            eventAuthority: pdas.dammEventAuthority,
+            eventAuthority: relaunchPdas.dammEventAuthority,
             systemProgram: anchor.web3.SystemProgram.programId,
             tokenProgram: TOKEN_PROGRAM_ID,
             associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
