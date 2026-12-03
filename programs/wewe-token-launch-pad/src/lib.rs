@@ -91,9 +91,27 @@ pub mod wewe_token_launch_pad {
     //     ctx.accounts.handle_emergency_unlock()
     // }
 
+    // M-01: record the single-slot balance-snapshot root for the active milestone round, before
+    // any backer is settled. The off-chain service captures all balances at one slot and submits
+    // the Merkle root here.
     #[access_control(check(&ctx.accounts.authority, &ctx.accounts.config))]
-    pub fn snapshot_backer_amount(ctx: Context<SnapshotBacker>) -> Result<()> {
-        ctx.accounts.handle_snapshot()
+    pub fn set_milestone_snapshot(
+        ctx: Context<SetMilestoneSnapshot>,
+        root: [u8; 32],
+        slot: u64,
+    ) -> Result<()> {
+        ctx.accounts.handle_set_milestone_snapshot(root, slot)
+    }
+
+    // M-01: settle one backer against the proven snapshot balance instead of a live token
+    // balance, so balances for the whole round come from one instant and cannot be double-counted.
+    #[access_control(check(&ctx.accounts.authority, &ctx.accounts.config))]
+    pub fn snapshot_backer_amount(
+        ctx: Context<SnapshotBacker>,
+        snapshot_balance: u64,
+        proof: Vec<[u8; 32]>,
+    ) -> Result<()> {
+        ctx.accounts.handle_snapshot(snapshot_balance, proof)
     }
 
     #[access_control(check(&ctx.accounts.authority, &ctx.accounts.config))]

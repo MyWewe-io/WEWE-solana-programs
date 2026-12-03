@@ -31,6 +31,14 @@ pub struct Proposal {
     // must not re-debit native SOL for backing (the WSOL vault already holds it staged),
     // otherwise a relaunch double-charges the shared native vault and drains pending proposals.
     pub is_relaunch: bool,
+    // M-01: Merkle root over (backer, balance) captured off-chain at ONE fixed slot for the
+    // current milestone round. Settlement proves each backer's balance against this root
+    // instead of reading a live token balance per transaction, so balances can no longer be
+    // double-counted by passing the same tokens between backers across separate settlements.
+    // All-zero until set_milestone_snapshot is called for the round; re-zeroed at each start.
+    pub milestone_snapshot_root: [u8; 32],
+    // M-01: the slot the snapshot was taken at, recorded for auditability of the captured set.
+    pub milestone_snapshot_slot: u64,
     #[max_len(32)]
     pub token_name: String,
     #[max_len(10)]

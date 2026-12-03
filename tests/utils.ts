@@ -3,6 +3,76 @@ import * as anchor from '@coral-xyz/anchor';
 import Decimal from "decimal.js";
 import { getAssociatedTokenAddressSync, TOKEN_PROGRAM_ID } from '@solana/spl-token';
 import BN from "bn.js";
+import { createHash } from "crypto";
+
+// M-01: off-chain balance-snapshot Merkle tree. Must hash identically to the on-chain verifier
+// in programs/.../src/utils/merkle.rs:
+//   leaf = sha256(0x00 || backer(32) || balance_le(8))   node = sha256(0x01 || min || max)
+// Sorted pairs (so proofs carry no direction) and domain-separation bytes (0x00 leaf / 0x01 node).
+const sha256 = (...parts: Buffer[]): Buffer => {
+  const h = createHash("sha256");
+  for (const p of parts) h.update(p);
+  return h.digest();
+};
+
+export const snapshotLeaf = (backer: anchor.web3.PublicKey, balanceBaseUnits: bigint): Buffer => {
+  const bal = Buffer.alloc(8);
+  bal.writeBigUInt64LE(balanceBaseUnits);
+  return sha256(Buffer.from([0x00]), backer.toBuffer(), bal);
+};
+
+const hashNode = (a: Buffer, b: Buffer): Buffer => {
+  const [lo, hi] = Buffer.compare(a, b) <= 0 ? [a, b] : [b, a];
+  return sha256(Buffer.from([0x01]), lo, hi);
+};
+
+export type SnapshotEntry = { backer: anchor.web3.PublicKey; balance: bigint };
+
+// Builds the tree and exposes the root + per-backer proofs, encoded for Anchor:
+//   root/proof elements as number[] of length 32, matching [u8; 32] / Vec<[u8; 32]>.
+export class SnapshotTree {
+  private layers: Buffer[][];
+  private index = new Map<string, number>();
+
+  constructor(entries: SnapshotEntry[]) {
+    const leaves = entries.map((e, i) => {
+      this.index.set(e.backer.toBase58(), i);
+      return snapshotLeaf(e.backer, e.balance);
+    });
+    this.layers = [leaves];
+    let cur = leaves;
+    while (cur.length > 1) {
+      const next: Buffer[] = [];
+      for (let i = 0; i < cur.length; i += 2) {
+        // odd tail node is promoted unchanged (no sibling), matching the on-chain fold
+        next.push(i + 1 === cur.length ? cur[i] : hashNode(cur[i], cur[i + 1]));
+      }
+      this.layers.push(next);
+      cur = next;
+    }
+  }
+
+  rootBuffer(): Buffer {
+    return this.layers[this.layers.length - 1][0];
+  }
+
+  root(): number[] {
+    return Array.from(this.rootBuffer());
+  }
+
+  proof(backer: anchor.web3.PublicKey): number[][] {
+    let idx = this.index.get(backer.toBase58());
+    if (idx === undefined) throw new Error(`backer ${backer.toBase58()} not in snapshot`);
+    const out: number[][] = [];
+    for (let l = 0; l < this.layers.length - 1; l++) {
+      const layer = this.layers[l];
+      const sibling = idx % 2 === 1 ? idx - 1 : idx + 1;
+      if (sibling < layer.length) out.push(Array.from(layer[sibling]));
+      idx = Math.floor(idx / 2);
+    }
+    return out;
+  }
+}
 
 export const WSOL_MINT = new anchor.web3.PublicKey("So11111111111111111111111111111111111111112");
 

@@ -119,6 +119,8 @@ impl<'info> CreateProposal<'info> {
             position: Pubkey::default(),
             milestone_budget: 0,
             is_relaunch: false,
+            milestone_snapshot_root: [0u8; 32],
+            milestone_snapshot_slot: 0,
             token_name: token_name.clone(),
             token_symbol: token_symbol.clone(),
             token_uri: token_uri.clone(),

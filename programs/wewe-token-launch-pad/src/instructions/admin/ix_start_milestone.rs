@@ -134,6 +134,10 @@ impl<'info> InitialiseMilestone<'info> {
         self.proposal.milestone_active = true;
         self.proposal.milestone_backers_weighted = 0;
         self.proposal.milestone_reputation_sum = 0;
+        // M-01: each round captures a fresh balance snapshot. Clear the previous round's root
+        // so set_milestone_snapshot must record a new one before any backer can be settled.
+        self.proposal.milestone_snapshot_root = [0u8; 32];
+        self.proposal.milestone_snapshot_slot = 0;
 
         emit!(MilestoneStarted {
             proposal: self.proposal.key(),

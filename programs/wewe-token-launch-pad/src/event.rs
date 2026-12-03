@@ -101,3 +101,11 @@ pub struct MilestoneEnded {
     pub cycle: u8,
     pub burned_units: u64,
 }
+
+#[event]
+pub struct MilestoneSnapshotSet {
+    pub proposal: Pubkey,
+    pub cycle: u8,
+    pub slot: u64,
+    pub root: [u8; 32],
+}
