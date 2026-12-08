@@ -83,6 +83,11 @@ impl<'info> Contribute<'info> {
             !self.proposal.is_pool_launched,
             ProposalError::PoolAlreadyLaunched
         );
+        // F-03: reject new backing during a reset (`is_relaunch == true`). reset_pool_launch
+        // stages recovery backing in the WSOL vault and clears is_pool_launched; create_pool
+        // skips native->WSOL wrapping for a relaunch, so native SOL deposited now would never
+        // move to the WSOL vault and would strand in / double-charge the shared native vault.
+        require!(!self.proposal.is_relaunch, ProposalError::PoolAlreadyLaunched);
         require!(
             self.proposal.total_backers < MAXIMUM_BACKERS,
             ProposalError::BackingGoalReached

@@ -37,7 +37,15 @@ impl<'info> SnapshotBacker<'info> {
     // snapshot slot, proven by `proof` against the root stored by set_milestone_snapshot. The
     // balance is NO LONGER read from a live token account, so it cannot change between the
     // moment the snapshot was taken and the moment this backer is settled.
-    pub fn handle_snapshot(&mut self, snapshot_balance: u64, proof: Vec<[u8; 32]>) -> Result<()> {
+    // F-01: `snapshot_claim_amount` is the backer's unclaimed reward credit (whole-token units)
+    // captured at that SAME snapshot slot and committed to the same leaf, so a claim between the
+    // snapshot slot and settlement cannot erase credit from the backer's scored holdings.
+    pub fn handle_snapshot(
+        &mut self,
+        snapshot_balance: u64,
+        snapshot_claim_amount: u64,
+        proof: Vec<[u8; 32]>,
+    ) -> Result<()> {
         require!(self.proposal.is_pool_launched, ProposalError::TargetNotMet);
         require!(
             self.proposal.milestone_active,
@@ -49,8 +57,9 @@ impl<'info> SnapshotBacker<'info> {
             self.proposal.milestone_snapshot_root != [0u8; 32],
             ProposalError::SnapshotRootNotSet
         );
-        // Verify the (backer, snapshot_balance) leaf is committed to by the recorded root.
-        let leaf = snapshot_leaf(&self.backer.key(), snapshot_balance);
+        // Verify the (backer, snapshot_balance, snapshot_claim_amount) leaf is committed to by
+        // the recorded root. Both values are bound to the single snapshot slot.
+        let leaf = snapshot_leaf(&self.backer.key(), snapshot_balance, snapshot_claim_amount);
         require!(
             verify_proof(self.proposal.milestone_snapshot_root, leaf, &proof),
             ProposalError::InvalidSnapshotProof
@@ -85,10 +94,14 @@ impl<'info> SnapshotBacker<'info> {
         let per_units = (per as u128).saturating_mul(pow as u128);
         let expected_units = per_units.saturating_mul(cur as u128);
         // Rewards earned at prior milestones but not yet claimed are owed to the backer (not
-        // sold), so they count as "held". `claim_amount` is the exact unclaimed whole-token
-        // amount as it stands BEFORE this round's credit is added below; capture it now so it
-        // can also feed the reputation score (L-03) consistently.
-        let prior_claim = self.backer_account.claim_amount;
+        // sold), so they count as "held". `prior_claim` is the unclaimed whole-token credit as
+        // of the snapshot slot (proven in the leaf), NOT the live `backer_account.claim_amount`.
+        // F-01: reading it live let a backer who claimed between the snapshot slot and settlement
+        // lose that credit from both the frozen `snapshot_balance` and the now-zero live credit,
+        // dropping them a reward tier and lowering the reputation burn (L-03) despite selling
+        // nothing. The proven snapshot value is this round's scoring input; the running balance
+        // mutation below still adds to the live `claim_amount`.
+        let prior_claim = snapshot_claim_amount;
         let actual_units = (snapshot_balance as u128)
             .saturating_add((prior_claim as u128).saturating_mul(pow as u128));
 

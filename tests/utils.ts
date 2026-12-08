@@ -7,18 +7,28 @@ import { createHash } from "crypto";
 
 // M-01: off-chain balance-snapshot Merkle tree. Must hash identically to the on-chain verifier
 // in programs/.../src/utils/merkle.rs:
-//   leaf = sha256(0x00 || backer(32) || balance_le(8))   node = sha256(0x01 || min || max)
+//   leaf = sha256(0x00 || backer(32) || balance_le(8) || claim_amount_le(8))
+//   node = sha256(0x01 || min || max)
 // Sorted pairs (so proofs carry no direction) and domain-separation bytes (0x00 leaf / 0x01 node).
+// F-01: the leaf also commits the backer's unclaimed reward credit (`claim_amount`, whole-token
+// units) captured at the SAME snapshot slot, so a claim between the snapshot and settlement
+// cannot drop an honest holder a reward tier.
 const sha256 = (...parts: Buffer[]): Buffer => {
   const h = createHash("sha256");
   for (const p of parts) h.update(p);
   return h.digest();
 };
 
-export const snapshotLeaf = (backer: anchor.web3.PublicKey, balanceBaseUnits: bigint): Buffer => {
+export const snapshotLeaf = (
+  backer: anchor.web3.PublicKey,
+  balanceBaseUnits: bigint,
+  claimAmount: bigint = 0n,
+): Buffer => {
   const bal = Buffer.alloc(8);
   bal.writeBigUInt64LE(balanceBaseUnits);
-  return sha256(Buffer.from([0x00]), backer.toBuffer(), bal);
+  const claim = Buffer.alloc(8);
+  claim.writeBigUInt64LE(claimAmount);
+  return sha256(Buffer.from([0x00]), backer.toBuffer(), bal, claim);
 };
 
 const hashNode = (a: Buffer, b: Buffer): Buffer => {
@@ -26,7 +36,7 @@ const hashNode = (a: Buffer, b: Buffer): Buffer => {
   return sha256(Buffer.from([0x01]), lo, hi);
 };
 
-export type SnapshotEntry = { backer: anchor.web3.PublicKey; balance: bigint };
+export type SnapshotEntry = { backer: anchor.web3.PublicKey; balance: bigint; claimAmount?: bigint };
 
 // Builds the tree and exposes the root + per-backer proofs, encoded for Anchor:
 //   root/proof elements as number[] of length 32, matching [u8; 32] / Vec<[u8; 32]>.
@@ -37,7 +47,7 @@ export class SnapshotTree {
   constructor(entries: SnapshotEntry[]) {
     const leaves = entries.map((e, i) => {
       this.index.set(e.backer.toBase58(), i);
-      return snapshotLeaf(e.backer, e.balance);
+      return snapshotLeaf(e.backer, e.balance, e.claimAmount ?? 0n);
     });
     this.layers = [leaves];
     let cur = leaves;

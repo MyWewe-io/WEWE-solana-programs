@@ -11,15 +11,29 @@ use anchor_lang::solana_program::hash::hashv;
 // the double-count / collusion path and makes payouts independent of settlement order.
 //
 // Hashing (must match the off-chain builder exactly):
-//   leaf  = sha256(0x00 || backer_pubkey(32) || balance_le(8))      // base units
+//   leaf  = sha256(0x00 || backer_pubkey(32) || balance_le(8) || claim_amount_le(8))
 //   node  = sha256(0x01 || min(a,b) || max(a,b))                    // sorted pair
 // Domain-separation bytes (0x00 for leaves, 0x01 for internal nodes) prevent a proof element
 // from being reinterpreted as a leaf (second-preimage). Sorting each pair removes the need to
 // carry left/right direction flags in the proof.
+//
+// F-01: the leaf commits BOTH the wallet balance (base units) AND the unclaimed reward credit
+// (`Backers.claim_amount`, whole-token units) captured at the SAME snapshot slot. Settlement
+// scores a backer on balance + unclaimed credit; reading the credit live let a backer claim
+// between the snapshot slot and their settlement and have those tokens vanish from both the
+// frozen balance and the now-zeroed live credit, dropping an honest holder into a lower tier.
+// Committing the credit at the snapshot slot ties both inputs to one instant.
 
-/// Leaf hash for one backer's snapshot balance (in the mint's base units).
-pub fn snapshot_leaf(backer: &Pubkey, balance: u64) -> [u8; 32] {
-    hashv(&[&[0x00u8], backer.as_ref(), &balance.to_le_bytes()]).to_bytes()
+/// Leaf hash for one backer's snapshot: wallet balance (base units) and the unclaimed reward
+/// credit (`claim_amount`, whole-token units) as of the snapshot slot.
+pub fn snapshot_leaf(backer: &Pubkey, balance: u64, claim_amount: u64) -> [u8; 32] {
+    hashv(&[
+        &[0x00u8],
+        backer.as_ref(),
+        &balance.to_le_bytes(),
+        &claim_amount.to_le_bytes(),
+    ])
+    .to_bytes()
 }
 
 /// Recompute the root from a leaf and its proof, folding sorted pairs upward.

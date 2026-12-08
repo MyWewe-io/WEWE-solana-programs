@@ -109,9 +109,11 @@ pub mod wewe_token_launch_pad {
     pub fn snapshot_backer_amount(
         ctx: Context<SnapshotBacker>,
         snapshot_balance: u64,
+        snapshot_claim_amount: u64,
         proof: Vec<[u8; 32]>,
     ) -> Result<()> {
-        ctx.accounts.handle_snapshot(snapshot_balance, proof)
+        ctx.accounts
+            .handle_snapshot(snapshot_balance, snapshot_claim_amount, proof)
     }
 
     #[access_control(check(&ctx.accounts.authority, &ctx.accounts.config))]
