@@ -139,9 +139,27 @@ impl<'info> DammV2<'info> {
             ProposalError::NotOwner
         );
 
+        // F-02: state guards must run BEFORE the below-target expiry auto-rejection. Previously
+        // the expiry branch `return Ok(())`-ed above these checks, so a duplicate create_pool on
+        // an already-launched (or resetting) proposal could set `is_rejected = true` on a live
+        // proposal once `min_backers` was raised past its backer count, bricking milestones and
+        // opening refunds against the shared vault; repeated calls on an expired proposal also
+        // re-emitted ProposalRejected instead of failing.
+        require!(!self.proposal.is_rejected, ProposalError::ProposalRejected);
+        require!(
+            !self.proposal.is_pool_launched,
+            ProposalError::PoolAlreadyLaunched
+        );
+
         let now = Clock::get()?.unix_timestamp;
         let elapsed = now.saturating_sub(self.proposal.time_started);
-        if elapsed >= SECONDS_TO_DAYS * 3 && self.proposal.total_backers < self.config.min_backers // MINIMUM_BACKERS
+        // F-02: never auto-reject a relaunch. A relaunch is the recovery path for a proposal that
+        // already met its target and launched once; a later `min_backers` increase must not turn
+        // it into a below-target rejection.
+        if !self.proposal.is_relaunch
+            && elapsed >= SECONDS_TO_DAYS * 3
+            && self.proposal.total_backers < self.config.min_backers
+        // MINIMUM_BACKERS
         {
             self.proposal.is_rejected = true;
             emit!(ProposalRejected {
@@ -149,20 +167,28 @@ impl<'info> DammV2<'info> {
                 proposal_address: self.proposal.key(),
                 mint_account: self.proposal.mint_account.key(),
             });
-            // L-05: persist the automatic rejection. Falling through to the
-            // `require!(!is_rejected)` below made the instruction fail, which reverted the flag
-            // and the event, so the auto-rejection could never take effect and refunds stayed
-            // blocked until a separate reject_proposal call. Return Ok so the flag is committed.
+            // L-05: persist the automatic rejection. Falling through to a failing `require!`
+            // would revert the flag and the event, so the auto-rejection could never take effect
+            // and refunds stayed blocked until a separate reject_proposal call. Return Ok so the
+            // flag is committed.
             return Ok(());
         }
-        require!(!self.proposal.is_rejected, ProposalError::ProposalRejected);
+        // F-02: skip the target check for a relaunch, so a later `min_backers` increase cannot
+        // block relaunching a proposal that already met its target at its original launch.
         require!(
-            !self.proposal.is_pool_launched,
-            ProposalError::PoolAlreadyLaunched
-        );
-        require!(
-            self.proposal.total_backers >= self.config.min_backers, // MINIMUM_BACKERS,
+            self.proposal.is_relaunch
+                || self.proposal.total_backers >= self.config.min_backers, // MINIMUM_BACKERS,
             ProposalError::TargetNotMet
+        );
+
+        // F-04 / L-06: refuse to launch with a per-milestone budget smaller than the backer
+        // count. `milestone_budget` is captured from this config value at launch (below) and
+        // settlement divides it by `total_backers`; a budget below the backer count freezes the
+        // per-backer share at 0 PERMANENTLY on the proposal, and (unlike before) a later global
+        // config change can no longer recover it. Validate against the budget in force here.
+        require!(
+            self.config.total_airdrop_amount_per_milestone >= self.proposal.total_backers,
+            ProposalError::InvalidMilestoneBudget
         );
 
         // Mint tokens to token vault at the start
